@@ -116,31 +116,46 @@ func (s *Slot) Release(at time.Time) error {
 	return nil
 }
 
-// ReleasePlan collects the retention positions a closing request hands back to the
-// cabinet. Disposal walks the sample units of the request, and the plan keeps the
-// release addressed per cabinet slot so one closing run touches a slot once.
+// ReleasePlan tallies the retention positions a closing request hands back to
+// the cabinet. A request may keep several sample units in the same slot, and each
+// unit reserved one position at intake, so disposal must release one position per
+// unit rather than one per slot. The plan counts the pending releases per slot so
+// the caller can drive the capacity update once for every occupied position while
+// still reporting each touched slot a single time.
 type ReleasePlan struct {
 	order   []int64
-	planned map[int64]bool
+	counts  map[int64]int
+	created map[int64]bool
 }
 
 // NewReleasePlan builds an empty plan.
 func NewReleasePlan() *ReleasePlan {
-	return &ReleasePlan{planned: map[int64]bool{}}
+	return &ReleasePlan{counts: map[int64]int{}, created: map[int64]bool{}}
 }
 
-// Add registers a slot for release and reports whether this run still has to
-// execute it. A slot that is already part of the plan returns false.
+// Add registers one position of the slot for release and reports whether this is
+// the first position handed back for that slot, so the caller records the slot
+// code exactly once even when several units shared it.
 func (p *ReleasePlan) Add(slotID int64) bool {
-	if slotID <= 0 || p.planned[slotID] {
+	if slotID <= 0 {
 		return false
 	}
-	p.planned[slotID] = true
-	p.order = append(p.order, slotID)
-	return true
+	p.counts[slotID]++
+	first := !p.created[slotID]
+	if first {
+		p.created[slotID] = true
+		p.order = append(p.order, slotID)
+	}
+	return first
 }
 
-// SlotIDs returns the planned slots in the order the units were disposed.
+// Releases reports how many positions the plan must hand back for a slot.
+func (p *ReleasePlan) Releases(slotID int64) int {
+	return p.counts[slotID]
+}
+
+// SlotIDs returns the slots the plan addresses, in the order their first unit was
+// disposed.
 func (p *ReleasePlan) SlotIDs() []int64 {
 	return append([]int64(nil), p.order...)
 }

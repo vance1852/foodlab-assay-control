@@ -227,6 +227,10 @@ func (s *Service) Close(ctx context.Context, requestID int64) (CloseOutput, erro
 		freed := make([]string, 0, len(units))
 		disposed := 0
 		plan := retention.NewReleasePlan()
+		// Each stored unit reserved its own position at intake, so disposal hands one
+		// position back per unit. A request that split several units across the same
+		// slot must release that slot once for every unit, otherwise the cabinet
+		// would keep positions the samples no longer occupy.
 		for _, unit := range units {
 			if !unit.OccupiesSlot() {
 				continue
@@ -239,14 +243,14 @@ func (s *Service) Close(ctx context.Context, requestID int64) (CloseOutput, erro
 				return err
 			}
 			disposed++
-			if !plan.Add(slotID) {
-				continue
-			}
+			firstForSlot := plan.Add(slotID)
 			slot, err := tx.Retention().ReleaseSlot(ctx, laboratoryID, slotID, now)
 			if err != nil {
 				return err
 			}
-			freed = append(freed, slot.Code)
+			if firstForSlot {
+				freed = append(freed, slot.Code)
+			}
 		}
 		if err := request.Transition(assay.StatusClosed, now); err != nil {
 			return err

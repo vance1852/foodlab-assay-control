@@ -367,6 +367,78 @@ func TestCloseRejectedBeforeReport(t *testing.T) {
 	h.expectError(http.StatusUnprocessableEntity, "failed_precondition", status, envelope)
 }
 
+// TestCloseReleasesEveryUnitInSharedSlot reproduces the milk commission that keeps
+// two sample bottles in the same chilled slot. Both bottles reserved their own
+// position, so archiving the request must hand both positions back; otherwise the
+// cabinet would leak one available slot per closed commission and force the intake
+// desk to open the cabinet and correct the count by hand.
+func TestCloseReleasesEveryUnitInSharedSlot(t *testing.T) {
+	h := newHarness(t)
+	intake, analyst, reviewer := h.tokens()
+	slot := h.newSlot("TST-REL", 4, 2)
+
+	created := h.createRequest(intake, "CL-2100", "dairy", "expedite")
+	first := h.registerSample(intake, created.ID, slot.Code, 350)
+	second := h.registerSample(intake, created.ID, slot.Code, 350)
+	if first.Sample.SlotID != second.Sample.SlotID {
+		t.Fatalf("both milk bottles must share the same retention slot, got %d and %d",
+			first.Sample.SlotID, second.Sample.SlotID)
+	}
+	h.acceptRequest(intake, created.ID)
+
+	// Drive each bottle through its own reviewed measurement so the report can be
+	// issued and the request can reach the reported state required for closing. The
+	// two bottles run on different instruments so both assignments can be scheduled
+	// before either is reviewed; reviewing the first one settles the request into
+	// the reviewed state and would otherwise block scheduling the second.
+	firstAssignment := h.schedule(analyst, created.ID, first.Sample.ID, "GB5009-268-DAIRY-PB", "ICP-01").Assignment
+	secondAssignment := h.schedule(analyst, created.ID, second.Sample.ID, "GB4789-2-DAIRY-APC", "INC-01").Assignment
+	h.record(analyst, firstAssignment.ID, 0.02, "mg/kg", true)
+	h.record(analyst, secondAssignment.ID, 120, "CFU/g", true)
+	h.review(reviewer, firstAssignment.ID, true, "first bottle within limits")
+	h.review(reviewer, secondAssignment.ID, true, "second bottle within limits")
+
+	if status := h.request(http.MethodPost, requestPath(created.ID, "report"), reviewer, map[string]any{}, nil, nil); status != http.StatusCreated {
+		t.Fatalf("issue report: unexpected status %d", status)
+	}
+
+	// Both positions are occupied before the close.
+	before, err := h.store().Retention().SlotByCode(context.Background(), h.laboratoryID(), slot.Code)
+	if err != nil {
+		t.Fatalf("read slot before close: %v", err)
+	}
+	if before.UsedCount != 2 {
+		t.Fatalf("expected two occupied positions before close, got %d", before.UsedCount)
+	}
+
+	var closed struct {
+		Request      requestFixture `json:"request"`
+		FreedSlots   []string       `json:"freed_slots"`
+		DisposedUnit int            `json:"disposed_units"`
+	}
+	if status := h.request(http.MethodPost, requestPath(created.ID, "close"), reviewer, map[string]any{}, nil, &closed); status != http.StatusOK {
+		t.Fatalf("close request: unexpected status %d", status)
+	}
+	if closed.Request.Status != string(assay.StatusClosed) {
+		t.Fatalf("expected the request to be closed, got %q", closed.Request.Status)
+	}
+	if closed.DisposedUnit != 2 {
+		t.Fatalf("expected both sample units to be disposed, got %d", closed.DisposedUnit)
+	}
+
+	// The slot must be fully available again: each bottle returned its position.
+	after, err := h.store().Retention().SlotByCode(context.Background(), h.laboratoryID(), slot.Code)
+	if err != nil {
+		t.Fatalf("read slot after close: %v", err)
+	}
+	if after.UsedCount != 0 {
+		t.Fatalf("the shared slot must report zero occupied positions after close, got %d", after.UsedCount)
+	}
+	if !after.Accepts() {
+		t.Fatalf("the cabinet must accept new samples again after the commission was archived")
+	}
+}
+
 func TestBatchSchedulingReportsPartialFailure(t *testing.T) {
 	h := newHarness(t)
 	intake, analyst, _ := h.tokens()

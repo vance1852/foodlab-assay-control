@@ -183,3 +183,66 @@ func TestFreeNeverReportsNegativeCapacity(t *testing.T) {
 		t.Fatalf("free capacity must never be negative, got %d", slot.Free())
 	}
 }
+
+// TestReleasePlanCountsUnitsPerSlot guards against the cabinet leaking a
+// position when one request split several sample units across the same slot. The
+// plan must register one release per unit, because each unit reserved its own
+// position at intake, and it must expose each shared slot exactly once so the
+// closing report does not repeat a slot code.
+func TestReleasePlanCountsUnitsPerSlot(t *testing.T) {
+	plan := retention.NewReleasePlan()
+
+	// Two milk units stored in the same chilled cabinet slot.
+	first := plan.Add(4)
+	second := plan.Add(4)
+
+	if !first {
+		t.Fatal("the first unit of a slot must be reported as the first release")
+	}
+	if second {
+		t.Fatal("a second unit in the same slot must not register the slot a second time")
+	}
+	if plan.Releases(4) != 2 {
+		t.Fatalf("two units in slot 4 must yield two releases, got %d", plan.Releases(4))
+	}
+	if plan.Size() != 1 {
+		t.Fatalf("the shared slot must be exposed once, got %d slots", plan.Size())
+	}
+
+	// A unit in a different slot adds a second touched slot without resetting the
+	// count of the first one.
+	if !plan.Add(7) {
+		t.Fatal("a unit in a fresh slot must be reported as the first release")
+	}
+	if got := plan.SlotIDs(); len(got) != 2 || got[0] != 4 || got[1] != 7 {
+		t.Fatalf("expected slots [4 7] in disposal order, got %v", got)
+	}
+	if plan.Releases(4) != 2 || plan.Releases(7) != 1 {
+		t.Fatalf("release counts must stay stable across slots, got 4:%d 7:%d",
+			plan.Releases(4), plan.Releases(7))
+	}
+
+	// A slot identifier that was never added reports no pending release.
+	if plan.Releases(999) != 0 {
+		t.Fatalf("an unplanned slot must report zero releases, got %d", plan.Releases(999))
+	}
+
+	// Driving the release the plan describes must free exactly the registered
+	// positions: the slot returns to its original free capacity.
+	slot := newSlot() // capacity 2
+	if err := slot.Reserve(reference); err != nil {
+		t.Fatalf("reserve first unit: %v", err)
+	}
+	if err := slot.Reserve(reference); err != nil {
+		t.Fatalf("reserve second unit: %v", err)
+	}
+	for release := 0; release < plan.Releases(slot.ID); release++ {
+		if err := slot.Release(reference.Add(time.Hour)); err != nil {
+			t.Fatalf("release position %d: %v", release, err)
+		}
+	}
+	if slot.UsedCount != 0 || !slot.Accepts() {
+		t.Fatalf("after releasing every unit the slot must accept samples again, got %d occupied",
+			slot.UsedCount)
+	}
+}
