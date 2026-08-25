@@ -357,6 +357,63 @@ func TestReportRejectedWhileAssayUnsettled(t *testing.T) {
 	h.expectError(http.StatusUnprocessableEntity, "failed_precondition", status, envelope)
 }
 
+// TestBatchReviewAdvancesOnlyWhenAllAssaysSettled guards the reported scenario:
+// a milk request carries a lead scan and an aerobic plate count. Reviewing the
+// metal assay alone must not promote the request to reviewed while the
+// microbiology count is still awaiting review, and the eventual report must
+// carry both assays.
+func TestBatchReviewAdvancesOnlyWhenAllAssaysSettled(t *testing.T) {
+	h := newHarness(t)
+	intake, analyst, reviewer := h.tokens()
+	prepared := prepare(t, h, intake, "CL-2090", "dairy", "CHL-01")
+
+	lead := h.schedule(analyst, prepared.Request.ID, prepared.SampleID, "GB5009-268-DAIRY-PB", "ICP-01")
+	// Release the metal instrument before scheduling the microbiology assay on a
+	// separate instrument, otherwise the busy-instrument guard rejects the batch.
+	h.record(analyst, lead.Assignment.ID, 0.02, "mg/kg", true)
+	count := h.schedule(analyst, prepared.Request.ID, prepared.SampleID, "GB4789-2-DAIRY-APC", "INC-01")
+	h.record(analyst, count.Assignment.ID, 1000, "CFU/g", true)
+
+	// Reviewing the metal assay first must keep the request in testing, because
+	// the aerobic plate count has not been reviewed yet.
+	metalReview := h.review(reviewer, lead.Assignment.ID, true, "lead scan verified")
+	if metalReview.Request.Status != string(assay.StatusTesting) {
+		t.Fatalf("the request must stay in testing until every assay is reviewed, got %q",
+			metalReview.Request.Status)
+	}
+
+	// The report must be blocked while the batch is incomplete.
+	var envelope errorEnvelope
+	status := h.request(http.MethodPost, requestPath(prepared.Request.ID, "report"), reviewer, map[string]any{}, nil, &envelope)
+	h.expectError(http.StatusUnprocessableEntity, "failed_precondition", status, envelope)
+
+	countReview := h.review(reviewer, count.Assignment.ID, true, "plate count within specification")
+	if countReview.Request.Status != string(assay.StatusReviewed) {
+		t.Fatalf("the request must reach reviewed once the whole batch is reviewed, got %q",
+			countReview.Request.Status)
+	}
+
+	// The issued report must cover both assays of the batch.
+	var issued struct {
+		Disposition struct {
+			Decision     string `json:"decision"`
+			TotalAssays  int    `json:"total_assays"`
+			FailedAssays int    `json:"failed_assays"`
+		} `json:"disposition"`
+		Request requestFixture `json:"request"`
+	}
+	if status := h.request(http.MethodPost, requestPath(prepared.Request.ID, "report"), reviewer, map[string]any{}, nil, &issued); status != http.StatusCreated {
+		t.Fatalf("issue report after full batch review: unexpected status %d", status)
+	}
+	if issued.Disposition.TotalAssays != 2 || issued.Disposition.FailedAssays != 0 {
+		t.Fatalf("expected two covered assays with no failures, got %d total and %d failed",
+			issued.Disposition.TotalAssays, issued.Disposition.FailedAssays)
+	}
+	if issued.Request.Status != string(assay.StatusReported) {
+		t.Fatalf("expected the request to be reported, got %q", issued.Request.Status)
+	}
+}
+
 func TestCloseRejectedBeforeReport(t *testing.T) {
 	h := newHarness(t)
 	intake, _, reviewer := h.tokens()

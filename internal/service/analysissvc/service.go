@@ -528,17 +528,13 @@ func (s *Service) Review(ctx context.Context, in ReviewInput) (ReviewOutput, err
 		if err != nil {
 			return err
 		}
-		// A request reaches the reviewed state once the assays of the sample unit
-		// that was just accepted are settled. Units that are still travelling to the
-		// laboratory must not hold the file open.
+		// A request reaches the reviewed state only once every assignment of the
+		// batch is settled. Filtering down to the sample unit or method that was
+		// just accepted would let one reviewed assay release the whole request
+		// while siblings are still awaiting review, so the request is checked
+		// against its full set of assignments.
 		allSettled := true
 		for _, candidate := range assignments {
-			if candidate.SampleUnitID != assignment.SampleUnitID {
-				continue
-			}
-			if candidate.MethodID != assignment.MethodID {
-				continue
-			}
 			if !candidate.Status.Settled() {
 				allSettled = false
 				break
