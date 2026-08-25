@@ -3,6 +3,7 @@ package apptest
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"sync"
 	"testing"
 
@@ -305,5 +306,107 @@ func TestParallelRequestCreationProducesUniqueCodes(t *testing.T) {
 	}
 	if len(unique) != attempts {
 		t.Fatalf("expected %d unique request codes, got %d", attempts, len(unique))
+	}
+}
+
+// listPageFixture is the wire shape of a paged request listing.
+type listPageFixture struct {
+	Items    []requestFixture `json:"items"`
+	Total    int              `json:"total"`
+	Page     int              `json:"page"`
+	PageSize int              `json:"page_size"`
+}
+
+// fetchPage performs one paged listing call and decodes the response.
+func (h *harness) fetchPage(token string, number, size int) listPageFixture {
+	h.t.Helper()
+	var page listPageFixture
+	path := "/v1/assay-requests?page=" + strconv.Itoa(number) + "&page_size=" + strconv.Itoa(size) + "&sort=code&order=asc"
+	if status := h.request(http.MethodGet, path, token, nil, nil, &page); status != http.StatusOK {
+		h.t.Fatalf("list page %d returned status %d", number, status)
+	}
+	return page
+}
+
+// TestPagedListingCoversAllInflightWithoutOverlap asserts that paging through the
+// intake workspace returns every in-flight request exactly once. The page rows
+// must not alias across pages, so turning to the next page cannot replace the
+// records an operator already saw on a previous page.
+func TestPagedListingCoversAllInflightWithoutOverlap(t *testing.T) {
+	h := newHarness(t)
+	intake := h.login("intake.officer")
+
+	const total = 6
+	for i := 0; i < total; i++ {
+		h.createRequest(intake, "CL-5001", "dairy", "routine")
+	}
+
+	seen := make(map[string]bool, total)
+	for number := 1; ; number++ {
+		page := h.fetchPage(intake, number, 2)
+		if page.Total != total {
+			t.Fatalf("page %d: expected total %d, got %d", number, total, page.Total)
+		}
+		if len(page.Items) == 0 {
+			t.Fatalf("page %d returned no items before the whole set was covered", number)
+		}
+		for _, item := range page.Items {
+			if seen[item.Code] {
+				t.Fatalf("request %s appeared on more than one page", item.Code)
+			}
+			seen[item.Code] = true
+		}
+		if len(seen) == total {
+			break
+		}
+	}
+	if len(seen) != total {
+		t.Fatalf("expected to have seen %d requests across pages, got %d", total, len(seen))
+	}
+}
+
+// TestConcurrentPagesDoNotAliasRows fetches the first three pages concurrently.
+// A shared backing array would let one page's rows overwrite another's while it
+// was still being read, surfacing the same records on different pages. The gate
+// makes the races land on the same allocation instead of on goroutine start order.
+func TestConcurrentPagesDoNotAliasRows(t *testing.T) {
+	h := newHarness(t)
+	intake := h.login("intake.officer")
+
+	const total = 6
+	for i := 0; i < total; i++ {
+		h.createRequest(intake, "CL-5002", "dairy", "routine")
+	}
+
+	const pages = 3
+	gate := newBarrier(pages)
+	results := make([]listPageFixture, pages)
+	for number := 1; number <= pages; number++ {
+		go func(number int) {
+			defer gate.wg.Done()
+			<-gate.start
+			results[number-1] = h.fetchPage(intake, number, 2)
+		}(number)
+	}
+	gate.release()
+
+	allCodes := make(map[string]int)
+	for _, page := range results {
+		if page.Total != total {
+			t.Fatalf("expected total %d, got %d", page.Total, total)
+		}
+		for _, item := range page.Items {
+			allCodes[item.Code]++
+		}
+	}
+
+	// Each in-flight request must appear on exactly one page.
+	for code, count := range allCodes {
+		if count != 1 {
+			t.Fatalf("request %s appeared %d times across concurrent pages", code, count)
+		}
+	}
+	if len(allCodes) != total {
+		t.Fatalf("expected %d distinct requests across pages, got %d", total, len(allCodes))
 	}
 }

@@ -7,7 +7,6 @@ package repository
 import (
 	"context"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/vance1852/foodlab-assay-control/internal/apperr"
@@ -139,28 +138,6 @@ type RequestPage struct {
 	Total    int
 	Page     int
 	PageSize int
-}
-
-// PageBuffer recycles the backing array of a listing page. The workspace lists are
-// the hottest read path of the platform, so the buffer keeps one page worth of rows
-// allocated instead of growing a new slice for every request.
-type PageBuffer struct {
-	mu    sync.Mutex
-	items []assay.Request
-}
-
-// Take returns an empty slice with room for size rows.
-func (b *PageBuffer) Take(size int) []assay.Request {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if size < 0 {
-		size = 0
-	}
-	if cap(b.items) < size {
-		b.items = make([]assay.Request, 0, size)
-	}
-	b.items = b.items[:0]
-	return b.items
 }
 
 // SequenceRepository hands out gap free business numbers per laboratory.

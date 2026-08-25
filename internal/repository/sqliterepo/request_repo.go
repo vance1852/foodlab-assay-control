@@ -15,10 +15,6 @@ type requestRepo struct {
 	q queryer
 }
 
-// requestPageBuffer keeps one listing page worth of rows allocated for the request
-// workspace, which is polled by every operator screen.
-var requestPageBuffer = &repository.PageBuffer{}
-
 const clientColumns = `id, laboratory_id, code, name, contact_name, contact_phone, created_at`
 
 func (r requestRepo) CreateClient(ctx context.Context, client assay.Client) (assay.Client, error) {
@@ -178,7 +174,11 @@ func (r requestRepo) ListRequests(ctx context.Context, query repository.RequestQ
 	}
 	defer rows.Close()
 
-	items := requestPageBuffer.Take(normalized.Page.Size)
+	// Allocate a fresh slice per page. A shared, recycled backing array would
+	// alias across concurrent listings: a second page's rows would overwrite the
+	// first page's slice while operators were still reading it, so two pages
+	// showed the same records and the same request appeared on different pages.
+	items := make([]assay.Request, 0, normalized.Page.Size)
 	for rows.Next() {
 		request, err := scanRequest(rows)
 		if err != nil {
