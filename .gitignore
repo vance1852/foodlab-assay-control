@@ -1,0 +1,17 @@
+# Local database files.
+data/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Build output.
+bin/
+/foodlab-server
+/foodlab-server.exe
+
+# Local environment overrides.
+.env
+.env.local
+
+# Internal authoring notes that are not part of the product.
+SPEC_FREEZE.md
