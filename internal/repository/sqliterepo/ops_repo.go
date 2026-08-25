@@ -74,13 +74,11 @@ func (r idempotencyRepo) Reserve(
 	if record.Status == "" {
 		record.Status = "in_progress"
 	}
-	// A caller that retries a request which never reached a response still owns the
-	// reservation, so the unfinished attempt is handed back to it instead of
-	// inserting a second row for the same key.
+	// A retry against a key that already exists must never take the reservation
+	// over and re-run the operation: that would create a second business object.
+	// The caller is told the record exists and the Guard decides whether to
+	// replay a completed result or reject an attempt still in flight.
 	if existing, err := r.Find(ctx, record.LaboratoryID, record.Method, record.Path, record.Key); err == nil {
-		if existing.Status == "in_progress" && existing.Fingerprint == record.Fingerprint {
-			return existing, true, nil
-		}
 		return existing, false, nil
 	} else if !errors.Is(err, apperr.ErrNotFound) {
 		return repository.IdempotencyRecord{}, false, err

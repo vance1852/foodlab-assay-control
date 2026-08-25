@@ -1,6 +1,7 @@
 package apptest
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"testing"
@@ -9,6 +10,7 @@ import (
 	"github.com/vance1852/foodlab-assay-control/internal/domain/assay"
 	"github.com/vance1852/foodlab-assay-control/internal/idempotency"
 	"github.com/vance1852/foodlab-assay-control/internal/middleware"
+	"github.com/vance1852/foodlab-assay-control/internal/repository"
 )
 
 func TestHealthAndReadinessProbes(t *testing.T) {
@@ -404,6 +406,114 @@ func TestIdempotencyScopeIsPerEndpoint(t *testing.T) {
 	}
 	if registered.Sample.ID == 0 {
 		t.Fatal("expected a stored sample unit")
+	}
+}
+
+// TestIdempotencyKeyRejectsRetryWhileSubmissionIsInFlight reproduces the
+// reported incident: the intake desk resubmits with the same key before the
+// first submission produced a result. The retry must be rejected as a conflict
+// and must not create a second commission. The in flight reservation is seeded
+// directly because the handler always completes a successful submission, so an
+// unresolved record is what a slow or interrupted first submission leaves
+// behind.
+func TestIdempotencyKeyRejectsRetryWhileSubmissionIsInFlight(t *testing.T) {
+	h := newHarness(t)
+	intake := h.login("intake.officer")
+	const key = "intake-key-inflight-5512"
+
+	payload := map[string]any{
+		"client_code":   "CL-3500",
+		"client_name":   "Mingyuan Dairy",
+		"product_name":  "pasteurised milk 950ml",
+		"food_category": "dairy",
+		"priority":      "routine",
+	}
+	encoded, err := json.Marshal(payload)
+	if err != nil {
+		t.Fatalf("encode payload: %v", err)
+	}
+
+	// Seed an unresolved reservation exactly as an interrupted first submission
+	// would leave it: in progress, with no response body stored yet.
+	now := h.clock.Now()
+	record := repository.IdempotencyRecord{
+		LaboratoryID: h.laboratoryID(),
+		Method:       http.MethodPost,
+		Path:         "/v1/assay-requests",
+		Key:          key,
+		Fingerprint:  idempotency.Fingerprint(encoded),
+		Status:       "in_progress",
+		CreatedAt:    now,
+	}
+	if _, _, err := h.store().Idempotency().Reserve(context.Background(), record); err != nil {
+		t.Fatalf("seed in flight reservation: %v", err)
+	}
+
+	var envelope errorEnvelope
+	status := h.request(http.MethodPost, "/v1/assay-requests", intake, payload,
+		map[string]string{idempotency.HeaderName: key}, &envelope)
+	h.expectError(http.StatusConflict, "conflict", status, envelope)
+
+	var page struct {
+		Total int `json:"total"`
+	}
+	if status := h.request(http.MethodGet, "/v1/assay-requests", intake, nil, nil, &page); status != http.StatusOK {
+		t.Fatal("listing returned an unexpected status")
+	}
+	if page.Total != 0 {
+		t.Fatalf("a rejected retry must not create a request, got %d", page.Total)
+	}
+}
+
+// TestIdempotencyKeyReplaysResultAfterCompletion confirms that once the first
+// submission completed, a retry replays the stored result instead of rejecting.
+func TestIdempotencyKeyReplaysResultAfterCompletion(t *testing.T) {
+	h := newHarness(t)
+	intake := h.login("intake.officer")
+	headers := map[string]string{idempotency.HeaderName: "intake-key-complete-6623"}
+
+	payload := map[string]any{
+		"client_code":   "CL-3600",
+		"client_name":   "Hexin Dairy",
+		"product_name":  "drinking yogurt 250ml",
+		"food_category": "dairy",
+		"priority":      "routine",
+	}
+
+	var first requestFixture
+	if status := h.request(http.MethodPost, "/v1/assay-requests", intake, payload, headers, &first); status != http.StatusCreated {
+		t.Fatalf("first submission returned an unexpected status: %d", status)
+	}
+
+	// A new key still registers a distinct commission, proving the guard does
+	// not over reach into unrelated submissions.
+	var second requestFixture
+	if status := h.request(http.MethodPost, "/v1/assay-requests", intake, payload,
+		map[string]string{idempotency.HeaderName: "intake-key-complete-6624"}, &second); status != http.StatusCreated {
+		t.Fatalf("a new key must register a new request, got %d", status)
+	}
+	if second.ID == first.ID {
+		t.Fatal("a new key must not reuse the first request id")
+	}
+
+	var replay requestFixture
+	status := h.request(http.MethodPost, "/v1/assay-requests", intake, payload, headers, &replay)
+	if status != http.StatusOK {
+		t.Fatalf("a replay of a completed submission must return 200, got %d", status)
+	}
+	if replay.ID != first.ID || replay.Code != first.Code {
+		t.Fatalf("a replay must return the original request: %d/%s vs %d/%s",
+			replay.ID, replay.Code, first.ID, first.Code)
+	}
+
+	var page struct {
+		Total int `json:"total"`
+	}
+	if status := h.request(http.MethodGet, "/v1/assay-requests", intake, nil, nil, &page); status != http.StatusOK {
+		t.Fatal("listing returned an unexpected status")
+	}
+	if page.Total != 2 {
+		t.Fatalf("expected the two distinct submissions, got %d", page.Total)
 	}
 }
 

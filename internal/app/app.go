@@ -86,7 +86,7 @@ func New(ctx context.Context, cfg config.Config, opts Options) (*Application, er
 	intake := intakesvc.New(store, clk)
 	analysis := analysissvc.New(store, clk, cfg.WorkerMaxRetries)
 	reports := reportsvc.New(store, clk, cfg.WorkerMaxRetries)
-	guard := idempotency.New(store)
+	guard := idempotency.New(store.Idempotency())
 
 	if cfg.BootstrapEnabled {
 		if err := BootstrapWithPassword(ctx, store, auth, clk, logger, cfg.BootstrapPassword); err != nil {

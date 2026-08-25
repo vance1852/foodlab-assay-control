@@ -28,11 +28,12 @@ type Reservation struct {
 
 // Guard reserves and completes idempotency records.
 type Guard struct {
-	store repository.Store
+	store repository.IdempotencyRepository
 }
 
-// New builds the guard.
-func New(store repository.Store) *Guard {
+// New builds the guard. The dependency is narrowed to the idempotency facet so
+// the guard cannot reach into unrelated repositories and is cheap to test.
+func New(store repository.IdempotencyRepository) *Guard {
 	return &Guard{store: store}
 }
 
@@ -66,7 +67,7 @@ func (g *Guard) Reserve(
 		Status:       "in_progress",
 		CreatedAt:    now,
 	}
-	stored, owned, err := g.store.Idempotency().Reserve(ctx, record)
+	stored, owned, err := g.store.Reserve(ctx, record)
 	if err != nil {
 		return Reservation{}, err
 	}
@@ -78,10 +79,12 @@ func (g *Guard) Reserve(
 			"idempotency key %s was already used with a different payload", trimmed)
 	}
 	if stored.Status != "completed" {
-		// The stored attempt never produced a response body, so there is nothing to
-		// replay. The reservation is reused and the handler runs the operation for
-		// the caller that owns the key.
-		return Reservation{Record: stored, Owned: true}, nil
+		// The previous submission with this key has not produced a result yet, so a
+		// retry must be rejected instead of re-running the operation and creating a
+		// second business object. The caller is told to wait for the in flight
+		// attempt to finish; once it completes, a retry replays its stored response.
+		return Reservation{}, apperr.Newf(apperr.CodeConflict,
+			"idempotency key %s is still being processed; wait for the previous submission to finish before retrying", trimmed)
 	}
 	return Reservation{Record: stored, Replayed: true}, nil
 }
@@ -91,5 +94,5 @@ func (g *Guard) Complete(ctx context.Context, reservation Reservation, responseB
 	if !reservation.Owned {
 		return nil
 	}
-	return g.store.Idempotency().Complete(ctx, reservation.Record.ID, string(responseBody), now)
+	return g.store.Complete(ctx, reservation.Record.ID, string(responseBody), now)
 }
