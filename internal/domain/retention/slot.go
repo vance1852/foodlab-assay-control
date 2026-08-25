@@ -1,0 +1,130 @@
+// Package retention models the legally mandated retention cabinet: every stored
+// sample unit occupies one position in a temperature controlled slot. Capacity is
+// a hard business invariant, so the domain refuses to over allocate and the SQL
+// layer repeats the guard as a conditional update.
+package retention
+
+import (
+	"strings"
+	"time"
+
+	"github.com/vance1852/foodlab-assay-control/internal/apperr"
+)
+
+// SlotStatus is the operational state of a retention slot.
+type SlotStatus string
+
+const (
+	// SlotAvailable means the slot accepts new sample units.
+	SlotAvailable SlotStatus = "available"
+	// SlotFull means every position is occupied.
+	SlotFull SlotStatus = "full"
+	// SlotMaintenance means the slot is out of service.
+	SlotMaintenance SlotStatus = "maintenance"
+)
+
+// Slot is one addressable retention position group.
+type Slot struct {
+	ID            int64
+	LaboratoryID  int64
+	Code          string
+	Zone          string
+	TemperatureC  int
+	Capacity      int
+	UsedCount     int
+	Status        SlotStatus
+	Version       int64
+	UpdatedAt     time.Time
+	LastReleaseAt *time.Time
+}
+
+// Validate rejects slots that cannot be persisted.
+func (s Slot) Validate() error {
+	if s.LaboratoryID <= 0 {
+		return apperr.New(apperr.CodeInvalidArgument, "retention slot must belong to a laboratory")
+	}
+	if strings.TrimSpace(s.Code) == "" {
+		return apperr.New(apperr.CodeInvalidArgument, "retention slot code must not be empty")
+	}
+	if s.Capacity <= 0 {
+		return apperr.New(apperr.CodeInvalidArgument, "retention slot capacity must be positive")
+	}
+	if s.UsedCount < 0 {
+		return apperr.New(apperr.CodeInvalidArgument, "retention slot usage must not be negative")
+	}
+	if s.UsedCount > s.Capacity {
+		return apperr.Newf(apperr.CodeConflict,
+			"retention slot %s reports %d occupied positions for a capacity of %d", s.Code, s.UsedCount, s.Capacity)
+	}
+	switch s.Status {
+	case SlotAvailable, SlotFull, SlotMaintenance:
+	default:
+		return apperr.Newf(apperr.CodeInvalidArgument, "retention slot status %q is not recognised", string(s.Status))
+	}
+	if s.TemperatureC < -30 || s.TemperatureC > 25 {
+		return apperr.New(apperr.CodeInvalidArgument, "retention temperature must stay between -30C and 25C")
+	}
+	return nil
+}
+
+// Free reports the number of remaining positions.
+func (s Slot) Free() int {
+	free := s.Capacity - s.UsedCount
+	if free < 0 {
+		return 0
+	}
+	return free
+}
+
+// Accepts reports whether the slot can take another unit right now.
+func (s Slot) Accepts() bool {
+	return s.Status == SlotAvailable && s.Free() > 0
+}
+
+// Reserve claims one position. The returned error distinguishes an exhausted
+// cabinet from a slot that is administratively unavailable, because the two
+// cases lead to different operator actions.
+func (s *Slot) Reserve(at time.Time) error {
+	if s.Status == SlotMaintenance {
+		return apperr.Newf(apperr.CodeFailedPrecondition, "retention slot %s is under maintenance", s.Code)
+	}
+	if s.Free() <= 0 {
+		return apperr.Newf(apperr.CodeExhausted,
+			"retention slot %s has no free position (capacity %d)", s.Code, s.Capacity)
+	}
+	s.UsedCount++
+	if s.UsedCount >= s.Capacity {
+		s.Status = SlotFull
+	}
+	s.UpdatedAt = at
+	return nil
+}
+
+// Release frees one position after disposal.
+func (s *Slot) Release(at time.Time) error {
+	if s.UsedCount <= 0 {
+		return apperr.Newf(apperr.CodeFailedPrecondition,
+			"retention slot %s has no occupied position to release", s.Code)
+	}
+	s.UsedCount--
+	if s.Status == SlotFull && s.UsedCount < s.Capacity {
+		s.Status = SlotAvailable
+	}
+	released := at
+	s.LastReleaseAt = &released
+	s.UpdatedAt = at
+	return nil
+}
+
+// TemperatureFits reports whether the slot may host a food category. Chilled
+// categories must not be stored in an ambient cabinet.
+func (s Slot) TemperatureFits(category string) bool {
+	switch strings.ToLower(strings.TrimSpace(category)) {
+	case "frozen_food", "ice_cream":
+		return s.TemperatureC <= -15
+	case "dairy", "fresh_meat", "aquatic_product", "chilled_deli":
+		return s.TemperatureC <= 8
+	default:
+		return true
+	}
+}
