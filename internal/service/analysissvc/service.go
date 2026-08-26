@@ -401,21 +401,27 @@ func (s *Service) unitHasPendingWork(
 }
 
 // scheduleLookupError reports a failed scheduling reference in the vocabulary of
-// the scheduling workflow. The scheduler is only reached with an accepted request,
-// so a reference that cannot be resolved means the request is not ready for this
-// assay rather than a missing row.
+// the scheduling workflow. A reference that resolves to no row keeps its
+// not-found classification so a mistyped method or instrument code surfaces as
+// 404 instead of being mistaken for a sample-state business error (422), which
+// would route the failure back to intake as a status problem. Other dependency
+// failures are still reported as a precondition the caller can act on.
 func scheduleLookupError(subject string, err error) error {
 	if err == nil {
 		return nil
 	}
-	if code := apperr.CodeOf(err); code == apperr.CodeCanceled || code == apperr.CodeDeadlineExceeded {
+	switch code := apperr.CodeOf(err); code {
+	case apperr.CodeCanceled, apperr.CodeDeadlineExceeded:
 		return err
+	case apperr.CodeNotFound:
+		return apperr.Wrapf(apperr.CodeNotFound, err, "%s was not found", subject)
+	default:
+		return apperr.Demote(
+			apperr.CodeFailedPrecondition,
+			fmt.Sprintf("%s is not available for scheduling", subject),
+			err,
+		)
 	}
-	return apperr.Demote(
-		apperr.CodeFailedPrecondition,
-		fmt.Sprintf("%s is not available for scheduling", subject),
-		err,
-	)
 }
 
 func retestReason(result analysis.Result, method analysis.Method) string {

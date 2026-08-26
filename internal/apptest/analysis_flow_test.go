@@ -266,6 +266,47 @@ func TestMethodMatrixMustMatchFoodCategory(t *testing.T) {
 	h.expectError(http.StatusUnprocessableEntity, "failed_precondition", status, envelope)
 }
 
+// TestUnknownMethodOrInstrumentSurfacesAsNotFound guards the dispatch desk's
+// status-code routing: a mistyped method or instrument code must come back as a
+// 404 not-found (so the operator corrects the input) rather than a 422
+// failed-precondition (which the desk would bounce back to intake as a
+// sample-state problem). A correct method and a free instrument still succeed.
+func TestUnknownMethodOrInstrumentSurfacesAsNotFound(t *testing.T) {
+	h := newHarness(t)
+	intake, analyst, _ := h.tokens()
+	prepared := prepare(t, h, intake, "CL-2014", "dairy", "CHL-01")
+
+	var envelope errorEnvelope
+	status := h.request(http.MethodPost, "/v1/test-assignments", analyst, map[string]any{
+		"request_id":      prepared.Request.ID,
+		"sample_unit_id":  prepared.SampleID,
+		"method_code":     "GB5009-268-DAIRY-PX",
+		"instrument_code": "ICP-01",
+	}, nil, &envelope)
+	h.expectError(http.StatusNotFound, "not_found", status, envelope)
+	if !strings.Contains(envelope.Error.Message, "GB5009-268-DAIRY-PX") {
+		t.Fatalf("the error must name the missing method code, got %q", envelope.Error.Message)
+	}
+
+	envelope = errorEnvelope{}
+	status = h.request(http.MethodPost, "/v1/test-assignments", analyst, map[string]any{
+		"request_id":      prepared.Request.ID,
+		"sample_unit_id":  prepared.SampleID,
+		"method_code":     "GB5009-268-DAIRY-PB",
+		"instrument_code": "ICP-99",
+	}, nil, &envelope)
+	h.expectError(http.StatusNotFound, "not_found", status, envelope)
+	if !strings.Contains(envelope.Error.Message, "ICP-99") {
+		t.Fatalf("the error must name the missing instrument code, got %q", envelope.Error.Message)
+	}
+
+	// The correct method plus a still-idle instrument must schedule normally.
+	scheduled := h.schedule(analyst, prepared.Request.ID, prepared.SampleID, "GB5009-268-DAIRY-PB", "ICP-01")
+	if scheduled.Assignment.ID == 0 {
+		t.Fatal("expected a scheduled assignment for the valid method and instrument")
+	}
+}
+
 func TestUnitMismatchRejectsMeasurement(t *testing.T) {
 	h := newHarness(t)
 	intake, analyst, _ := h.tokens()
